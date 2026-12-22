@@ -62,7 +62,7 @@ final class PairOnDeviceService: ObservableObject {
         var preparedHandle: OpaquePointer?
         var serviceIDPtr: UnsafeMutablePointer<CChar>?
         var txtDataPtr: UnsafeMutablePointer<UInt8>?
-        var txtLen: Int = 0
+        var txtLen: UInt = 0
         var altIRK = [UInt8](repeating: 0, count: 16)
 
         let prepErr = hostName.withCString { nameC in
@@ -95,7 +95,7 @@ final class PairOnDeviceService: ObservableObject {
 
         var txtDict: [String: Data] = [:]
         if let txtDataPtr, txtLen > 0 {
-            let plistData = Data(bytes: txtDataPtr, count: txtLen)
+            let plistData = Data(bytes: txtDataPtr, count: Int(txtLen))
             idevice_data_free(txtDataPtr, txtLen)
             if let decoded = try? PropertyListSerialization.propertyList(from: plistData, format: nil) as? [String: String] {
                 for (k, v) in decoded {

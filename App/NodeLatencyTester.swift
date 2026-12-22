@@ -1,6 +1,7 @@
 import Darwin
 import Foundation
 import Network
+import VlessCore
 
 public enum LatencyTestMethod: String, Codable, CaseIterable, Identifiable, Sendable {
     case tcp
@@ -21,7 +22,7 @@ public enum LatencyTestMethod: String, Codable, CaseIterable, Identifiable, Send
         switch self {
         case .tcp: return "TCP 握手耗时（TCPing）"
         case .icmp: return "ICMP Echo Ping（部分节点可能禁 Ping）"
-        case .connect: return "代理连通性（已连本节点走 204 请求，未连走 TLS 握手）"
+        case .connect: return "真实 VLESS+REALITY+Vision 连通性（请求 Google 204）"
         }
     }
 }
@@ -45,8 +46,10 @@ public enum LatencyResult: Equatable, Sendable {
 }
 
 /// Performs node latency checks for TCP, ICMP (non-privileged Darwin datagram socket),
-/// and Connect (HTTP 204 via active tunnel, or TLS handshake fallback when disconnected).
+/// and Connect (HTTP 204 via active tunnel, or headless sing-box URLTest via VlessCore).
 public enum NodeLatencyTester {
+    public static let connectTestURL = "https://www.gstatic.com/generate_204"
+
     public static func test(
         node: VlessRealityNode,
         method: LatencyTestMethod,
@@ -64,7 +67,9 @@ public enum NodeLatencyTester {
             if isActiveAndConnected {
                 return await testHTTP204(timeoutSeconds: timeoutSeconds)
             } else {
-                return await testTLSConnect(host: node.host, port: node.port, sni: node.serverName, timeoutSeconds: timeoutSeconds)
+                return await Task.detached(priority: .userInitiated) {
+                    testViaVlessCore(node: node, timeoutSeconds: timeoutSeconds)
+                }.value
             }
         }
     }
@@ -79,22 +84,25 @@ public enum NodeLatencyTester {
         return await measureConnection(connection, timeoutSeconds: timeoutSeconds)
     }
 
-    /// TLS/TCP Connect handshake timing used when the tunnel isn't currently connected to this node.
-    private static func testTLSConnect(
-        host: String,
-        port: Int,
-        sni: String,
-        timeoutSeconds: TimeInterval
-    ) async -> LatencyResult {
-        guard let nwPort = NWEndpoint.Port(rawValue: UInt16(clamping: port)) else {
-            return .failed("端口无效")
+    /// Headless sing-box end-to-end VLESS+TCP+REALITY+Vision URLTest against Google 204.
+    private static func testViaVlessCore(node: VlessRealityNode, timeoutSeconds: TimeInterval) -> LatencyResult {
+        do {
+            let headlessJSON = try SingBoxConfigBuilder.buildHeadlessJSON(for: node)
+            let timeoutMs = Int32(max(1000, timeoutSeconds * 1000.0))
+            guard let result = VlesscoreTestNodeURL(headlessJSON, connectTestURL, timeoutMs) else {
+                return .failed("核心未返回结果")
+            }
+            if !result.error.isEmpty || result.delayMs < 0 {
+                if result.error.localizedCaseInsensitiveContains("deadline")
+                    || result.error.localizedCaseInsensitiveContains("timeout") {
+                    return .timeout
+                }
+                return .failed(result.error.isEmpty ? "测试失败" : result.error)
+            }
+            return .ms(max(1, Int(result.delayMs)))
+        } catch {
+            return .failed(error.localizedDescription)
         }
-        let tlsOptions = NWProtocolTLS.Options()
-        sec_protocol_options_set_tls_server_name(tlsOptions.securityProtocolOptions, sni)
-        let params = NWParameters(tls: tlsOptions, tcp: NWProtocolTCP.Options())
-        let endpoint = NWEndpoint.hostPort(host: NWEndpoint.Host(host), port: nwPort)
-        let connection = NWConnection(to: endpoint, using: params)
-        return await measureConnection(connection, timeoutSeconds: timeoutSeconds)
     }
 
     /// End-to-end HTTP 204 test through the currently connected VPN tunnel.

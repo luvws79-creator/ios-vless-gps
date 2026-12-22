@@ -34,6 +34,10 @@ public enum SharedConfig {
         containerURL?.appendingPathComponent(pairingFilename)
     }
 
+    public static var ddiCryptexDirectoryURL: URL? {
+        containerURL?.appendingPathComponent("DDI/Cryptex", isDirectory: true)
+    }
+
     public static func saveSingBoxConfig(_ json: String) throws {
         guard let url = singBoxConfigURL else {
             throw NSError(

@@ -14,6 +14,9 @@ build/
 .build-libbox/
 .build-idevice/
 Frameworks/
+Vendor/idevice/libidevice_ffi.a
+Vendor/idevice/idevice.h
+*.xcodeproj/
 
 # Python
 __pycache__/

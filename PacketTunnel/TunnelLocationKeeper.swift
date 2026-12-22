@@ -1,5 +1,6 @@
 import Foundation
 import os
+import os.proc
 
 /// Resident minimal DVT location keeper running inside `PacketTunnelProvider` (Approach A).
 ///
@@ -15,6 +16,7 @@ import os
 /// - Check `os_proc_available_memory()` before opening new DVT sessions or starting route timers.
 final class TunnelLocationKeeper {
     private let queue = DispatchQueue(label: "com.example.vlessgps.locationkeeper", qos: .utility)
+    private let ideviceSession = IdeviceTunnelSession()
 
     /// Refuse starting new DVT allocations if remaining Jetsam headroom drops below this threshold.
     private let minimumHeadroomBytes: Int = 8 * 1024 * 1024
@@ -25,6 +27,7 @@ final class TunnelLocationKeeper {
 
     private var isActive = false
     private var dvtConnected = false
+    private var lastPairingPath: String?
     private var currentCoordinate: TunnelCoordinate?
     private var routePoints: [TunnelCoordinate] = []
     private var routeIndex = 0
@@ -178,28 +181,36 @@ final class TunnelLocationKeeper {
     }
 
     private func ensureDVTConnectionLocked(pairingURL: URL) throws {
-        if dvtConnected { return }
-        // TODO: Integrate minimal jkcoxson/idevice FFI here (same features compiled into PacketTunnel target):
-        // 1. Load pairing plist from `pairingURL`.
-        // 2. Open RemotePairing tunnel to `10.7.0.1:49152` (loopback reflected inside this same extension).
-        // 3. Ensure DDI is mounted (download/stage DDI from Main App; avoid buffering huge images in RAM).
-        // 4. Open DVT RemoteServer & LocationSimulation channel.
-        _ = pairingURL
-        dvtConnected = true
+        if dvtConnected && ideviceSession.isActive { return }
+        // DVT session opens lazily on first `setLocation`, reusing the tunnel across heartbeats.
+        // We validate the pairing file exists here; `sendDVTCoordinateLocked` performs the actual connect/set.
+        guard FileManager.default.fileExists(atPath: pairingURL.path) else {
+            throw IdeviceBridgeError.pairingRead("pairingFile.plist 不存在")
+        }
+        lastPairingPath = pairingURL.path
     }
 
     private func sendDVTCoordinateLocked(_ coord: TunnelCoordinate) throws {
-        // TODO: Call `location_simulation_set(client, coord.latitude, coord.longitude)`.
-        _ = coord
+        guard let pairingPath = lastPairingPath ?? SharedConfig.pairingFileURL?.path else {
+            throw IdeviceBridgeError.pairingRead("未找到 pairingFile.plist")
+        }
+        try ideviceSession.setLocation(
+            latitude: coord.latitude,
+            longitude: coord.longitude,
+            pairingPath: pairingPath
+        )
+        dvtConnected = true
     }
 
     private func clearDVTLocationLocked() {
-        // TODO: Call `location_simulation_clear(client)` if connected.
+        if ideviceSession.isActive {
+            try? ideviceSession.clearLocation()
+        }
         disconnectDVTLocked()
     }
 
     private func disconnectDVTLocked() {
-        // TODO: Close DVT LocationSimulation client & RemotePairing tunnel handle cleanly to free memory.
+        ideviceSession.disconnect()
         dvtConnected = false
     }
 

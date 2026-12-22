@@ -178,4 +178,78 @@ public enum SingBoxConfigBuilder {
         }
         return json
     }
+
+    /// Builds a minimal headless config (no TUN inbound) for true end-to-end VLESS+REALITY+Vision
+    /// latency testing via `VlesscoreTestNodeURL` even when the VPN tunnel is disconnected.
+    public static func buildHeadlessJSON(
+        for node: VlessRealityNode,
+        directDNSServer: String = "223.5.5.5"
+    ) throws -> String {
+        var realityDict: [String: Any] = [
+            "enabled": true,
+            "public_key": node.publicKey
+        ]
+        if !node.shortID.isEmpty {
+            realityDict["short_id"] = node.shortID
+        }
+
+        let config: [String: Any] = [
+            "log": [
+                "level": "error",
+                "timestamp": false
+            ],
+            "dns": [
+                "servers": [
+                    [
+                        "type": "udp",
+                        "tag": "dns_direct",
+                        "server": directDNSServer
+                    ]
+                ],
+                "final": "dns_direct",
+                "strategy": "ipv4_only"
+            ],
+            "outbounds": [
+                [
+                    "type": "vless",
+                    "tag": "proxy",
+                    "server": node.host,
+                    "server_port": node.port,
+                    "uuid": node.uuid,
+                    "flow": node.flow,
+                    "packet_encoding": "xudp",
+                    "tls": [
+                        "enabled": true,
+                        "server_name": node.serverName,
+                        "utls": [
+                            "enabled": true,
+                            "fingerprint": node.fingerprint
+                        ],
+                        "reality": realityDict
+                    ]
+                ],
+                [
+                    "type": "direct",
+                    "tag": "direct"
+                ]
+            ],
+            "route": [
+                "default_domain_resolver": "dns_direct",
+                "final": "proxy"
+            ]
+        ]
+
+        let data = try JSONSerialization.data(
+            withJSONObject: config,
+            options: [.sortedKeys, .withoutEscapingSlashes]
+        )
+        guard let json = String(data: data, encoding: .utf8) else {
+            throw NSError(
+                domain: "SingBoxConfigBuilder",
+                code: 2,
+                userInfo: [NSLocalizedDescriptionKey: "无头测试 JSON 编码失败"]
+            )
+        }
+        return json
+    }
 }

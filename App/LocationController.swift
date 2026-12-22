@@ -72,6 +72,7 @@ public final class LocationController: ObservableObject {
     }
 
     private var routeTimer: Timer?
+    private let localSession = IdeviceTunnelSession()
 
     public init() {
         if SharedConfig.sharedDefaults.object(forKey: keeperModeKey) != nil {
@@ -209,8 +210,24 @@ public final class LocationController: ObservableObject {
         await MainActor.run { self.state = .connectingDVT }
         saveLastCoordinate(coordinate, active: true)
 
-        // TODO: Integrate minimal jkcoxson/idevice FFI here only if falling back to Main App mode.
-        await MainActor.run { self.state = .simulating(coordinate) }
+        guard let pairingPath = SharedConfig.pairingFileURL?.path else {
+            await MainActor.run { self.state = .unpaired }
+            return
+        }
+
+        do {
+            let session = self.localSession
+            try await Task.detached(priority: .userInitiated) {
+                try session.setLocation(
+                    latitude: coordinate.latitude,
+                    longitude: coordinate.longitude,
+                    pairingPath: pairingPath
+                )
+            }.value
+            await MainActor.run { self.state = .simulating(coordinate) }
+        } catch {
+            await MainActor.run { self.state = .failed(error.localizedDescription) }
+        }
     }
 
     /// Syncs status from the resident extension or re-applies last saved coordinate after reconnect.
@@ -240,7 +257,14 @@ public final class LocationController: ObservableObject {
             return
         }
 
-        // TODO: Call `location_simulation_clear(client)` when running in Main App fallback mode.
+        let session = self.localSession
+        Task.detached(priority: .userInitiated) {
+            if session.isActive {
+                try? session.clearLocation()
+            } else {
+                session.disconnect()
+            }
+        }
         refreshPairingState()
     }
 

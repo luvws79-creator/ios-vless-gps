@@ -4,6 +4,8 @@ import UniformTypeIdentifiers
 struct SettingsView: View {
     @EnvironmentObject private var proxyManager: ProxyManager
     @EnvironmentObject private var locationController: LocationController
+    @EnvironmentObject private var pairService: PairOnDeviceService
+    @EnvironmentObject private var ddiManager: DDIManager
 
     @State private var showingFileImporter = false
     @State private var pairingMessage: String?
@@ -20,10 +22,43 @@ struct SettingsView: View {
                             .fontWeight(.medium)
                     }
 
+                    if pairService.isBusy {
+                        Button(role: .destructive) {
+                            pairService.cancel()
+                        } label: {
+                            Label("取消本机自配对", systemImage: "xmark.circle")
+                        }
+                    } else {
+                        Button {
+                            pairService.start {
+                                locationController.refreshPairingState()
+                            }
+                        } label: {
+                            Label("开始 iOS 27 本机自配对", systemImage: "person.badge.key")
+                        }
+                    }
+
+                    if let pin = pairService.pin {
+                        HStack {
+                            Text("6 位配对码")
+                            Spacer()
+                            Text(pin)
+                                .font(.title2.monospacedDigit().bold())
+                                .foregroundStyle(Color.accentColor)
+                                .textSelection(.enabled)
+                        }
+                    }
+
+                    if let status = pairService.statusMessage {
+                        Text(status)
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
+                    }
+
                     Button {
                         showingFileImporter = true
                     } label: {
-                        Label("导入 pairingFile.plist", systemImage: "square.and.arrow.down")
+                        Label("手动导入 pairingFile.plist", systemImage: "square.and.arrow.down")
                     }
 
                     if let pairingMessage {
@@ -36,11 +71,43 @@ struct SettingsView: View {
                         Text("iOS 27 本机自配对步骤：")
                             .font(.caption.bold())
                         Text("1. 打开「设置 → 隐私与安全性 → 开发者模式」并启用。")
-                        Text("2. 接入 idevice 自配对主机后，在开发者模式内选择本 App 并输入配对码。")
+                        Text("2. 点击上方「开始 iOS 27 本机自配对」，然后在开发者模式内选择 VlessGPS 并输入配对码。")
                         Text("3. 修改锁屏密码或大版本升级系统后需重新配对。")
                     }
                     .font(.caption)
                     .foregroundStyle(.secondary)
+                }
+
+                Section("开发者磁盘镜像（Cryptex1 DDI）") {
+                    HStack {
+                        Label("本地缓存状态", systemImage: "externaldrive.fill")
+                        Spacer()
+                        Text(ddiManager.isCached ? "已缓存" : "未下载")
+                            .foregroundStyle(ddiManager.isCached ? .green : .orange)
+                            .fontWeight(.medium)
+                    }
+
+                    if ddiManager.isWorking && ddiManager.progress > 0 && ddiManager.progress < 1 {
+                        ProgressView(value: ddiManager.progress)
+                    }
+
+                    Text(ddiManager.statusText)
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+
+                    Button {
+                        Task { await ddiManager.downloadAndCache() }
+                    } label: {
+                        Label(ddiManager.isCached ? "重新下载 Cryptex1 DDI" : "下载 Cryptex1 DDI", systemImage: "arrow.down.circle")
+                    }
+                    .disabled(ddiManager.isWorking)
+
+                    Button {
+                        Task { await ddiManager.mountIfNeeded() }
+                    } label: {
+                        Label("检查 / 挂载 DDI（需已开启隧道）", systemImage: "opticaldiscdrive")
+                    }
+                    .disabled(ddiManager.isWorking || !ddiManager.isCached || !locationController.pairingFileExists)
                 }
 
                 Section("sing-box 隧道参数") {
@@ -89,7 +156,7 @@ struct SettingsView: View {
                 Section("注意事项") {
                     Label("仅在 Wi-Fi 下验证通过后，再测试移动数据模式。", systemImage: "wifi")
                     Label("iOS 27.0.1 请以 Apple 地图蓝点实际移动作为验收标准。", systemImage: "map")
-                    Label("sing-box / libbox 基于 GPL-3.0-or-later 许可。", systemImage: "doc.text")
+                    Label("sing-box / VlessCore 基于 GPL-3.0-or-later 许可。", systemImage: "doc.text")
                 }
                 .font(.caption)
                 .foregroundStyle(.secondary)

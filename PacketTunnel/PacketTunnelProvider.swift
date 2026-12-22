@@ -1,21 +1,18 @@
 import Foundation
 import Network
 import NetworkExtension
-
-// Uncomment once Libbox.xcframework is built and linked into the PacketTunnel target:
-// import Libbox
+import VlessCore
 
 /// Unified NEPacketTunnelProvider combining:
-/// 1. Local loopback reflection for 10.7.0.1 (so the Main App's idevice FFI can reach RemotePairing/Lockdown)
-/// 2. Minimal sing-box (Libbox) tunnel for VLESS + TCP + REALITY + Vision
+/// 1. Local loopback reflection for 10.7.0.1 <-> 10.7.1.1 inside `go-core`'s single `utun` reader
+/// 2. Minimal sing-box (`VlessCore.xcframework`) tunnel strictly for VLESS + TCP + REALITY + Vision
+/// 3. Resident minimal `idevice-ffi` DVT location keeper (Approach A)
 ///
-/// IMPORTANT:
-/// - Keep Go memory usage under iOS Network Extension's ~50 MB Jetsam limit:
-///   set `GOMEMLIMIT=22MiB` (reserving headroom for TunnelLocationKeeper) and keep sing-box rule-sets minimal or empty.
-/// - Verify with your pinned `sing-box` version's `Libbox.xcframework` API when uncommenting
-///   the Libbox integration hooks below.
+/// Memory budget (iOS Network Extension ~50 MB Jetsam ceiling):
+/// - `GOMEMLIMIT=22MiB` + `debug.SetGCPercent(50)` via `VlesscoreSetMemoryLimit(22)`
+/// - Minimal `go-core` registry (only `tun`, `vless`, `direct`, `block`, `udp`/`https`/`local` DNS)
+/// - Minimal `idevice-ffi` features (no screenshot/AFC/backup/WDA; DDI download stays in Main App)
 final class PacketTunnelProvider: NEPacketTunnelProvider {
-    private let loopbackQueue = DispatchQueue(label: "com.example.vlessgps.loopback", qos: .userInitiated)
     private let reloadQueue = DispatchQueue(label: "com.example.vlessgps.reload", qos: .userInitiated)
     private let pathMonitor = NWPathMonitor()
     private let locationKeeper = TunnelLocationKeeper()
@@ -24,13 +21,10 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     private var reloadCount = 0
     private var lastReloadTimestamp: TimeInterval?
 
-    // TODO: Replace with concrete Libbox types from your pinned sing-box build:
-    // private var commandServer: LibboxCommandServer?
-    // private var boxService: LibboxBoxService?
-
     override func startTunnel(options: [String: NSObject]?, completionHandler: @escaping (Error?) -> Void) {
         // Approach A budget: reserve headroom inside iOS's ~50 MB Jetsam ceiling for the minimal idevice DVT keeper.
         setenv("GOMEMLIMIT", "22MiB", 1)
+        VlesscoreSetMemoryLimit(22)
 
         do {
             let configJSON = try SharedConfig.loadSingBoxConfig()
@@ -48,27 +42,18 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
 
                 self.reloadQueue.async {
                     self.isRunning = true
-                    self.startPathMonitor()
 
                     do {
-                        try self.startLibbox(configJSON: configJSON)
+                        try self.startCore(configJSON: configJSON)
                         self.lastReloadTimestamp = Date().timeIntervalSince1970
                     } catch {
                         self.isRunning = false
-                        self.pathMonitor.cancel()
                         completionHandler(error)
                         return
                     }
 
-                    // Start loopback packet loop ONLY for 10.7.0.0/24 traffic if you split at packetFlow level.
-                    // NOTE: You must NOT have two competing readers on `packetFlow.readPackets` simultaneously.
-                    // Pick ONE architecture when wiring Libbox:
-                    //   Option 1 (Recommended): Patch/wrap the TUN fd handoff in a small Go helper inside libbox
-                    //     that inspects IPv4 dst == 10.7.0.1 and reflects directly on the utun fd, passing all other
-                    //     packets into sing-box's TUN stack.
-                    //   Option 2: Read packets from `packetFlow.readPackets` here, pass loopback packets through
-                    //     `LoopbackReflector.reflectIfLoopback(packet:)`, and feed remaining packets to a virtual fd/pipe.
-                    self.startLoopbackPumpIfStandalone()
+                    // Start path monitor after VlessCore is initialized so interface updates land immediately.
+                    self.startPathMonitor()
 
                     // Approach A: automatically resume last active simulated GPS coordinate even if Main App is closed.
                     self.locationKeeper.resumeIfNeeded()
@@ -86,7 +71,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             self.isRunning = false
             self.pathMonitor.cancel()
             self.locationKeeper.shutdown()
-            self.stopLibbox()
+            self.stopCore()
             completionHandler()
         }
     }
@@ -97,21 +82,35 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     }
 
     override func wake() {
-        // When waking back up or regaining network, probe/refresh outbound interfaces inside Libbox if needed.
-        locationKeeper.onNetworkRecovered()
+        reloadQueue.async {
+            if self.isRunning {
+                VlesscoreResetNetwork()
+            }
+            self.locationKeeper.onNetworkRecovered()
+        }
     }
 
     private func startPathMonitor() {
         pathMonitor.pathUpdateHandler = { [weak self] path in
             guard let self else { return }
             let satisfied = (path.status == .satisfied)
+            let primaryIf = path.availableInterfaces.first(where: { !$0.name.hasPrefix("utun") })
+
             self.reloadQueue.async {
+                if self.isRunning {
+                    if let primaryIf, satisfied {
+                        VlesscoreUpdateDefaultInterface(primaryIf.name, Int32(primaryIf.index))
+                    } else {
+                        VlesscoreUpdateDefaultInterface("", -1)
+                    }
+                }
+
                 let changed = (satisfied != self.hasInternetPath)
                 self.hasInternetPath = satisfied
                 // Never stop the tunnel when internet drops: keep 10.7.0.1 loopback alive!
-                // When internet returns after being offline, notify Libbox and keep DVT location alive.
+                // When internet returns after being offline, refresh sing-box and keep DVT location alive.
                 if changed && satisfied && self.isRunning {
-                    // TODO: Optionally call Libbox's interface-reset / network-change API here.
+                    VlesscoreResetNetwork()
                     self.locationKeeper.onNetworkRecovered()
                 }
             }
@@ -155,7 +154,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                         break
                     }
                     let newConfigJSON = try SharedConfig.loadSingBoxConfig()
-                    try self.reloadLibbox(configJSON: newConfigJSON)
+                    try self.reloadCore(configJSON: newConfigJSON)
                     self.reloadCount += 1
                     self.lastReloadTimestamp = Date().timeIntervalSince1970
                     response = TunnelResponse(
@@ -246,62 +245,32 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         return settings
     }
 
-    private func startLibbox(configJSON: String) throws {
-        // TODO: Wire up Libbox.xcframework according to the exact sing-box tag you build:
-        // Example pattern in sing-box-for-apple:
-        //   let service = try LibboxNewService(configJSON, platformInterface)
-        //   try service.start()
-        //   self.boxService = service
-        //
-        // In your PlatformInterface implementation:
-        // - `openTun(options:)` returns the utun file descriptor from `packetFlow`
-        //   (or your Go-side split wrapper that reflects 10.7.0.1 first).
-        // - `autoDetectInterfaceControl(fd:)` protects outbound sockets from routing loops.
-        _ = configJSON
-    }
-
-    private func reloadLibbox(configJSON: String) throws {
-        // Hot-reloads only the sing-box service instance while keeping NEPacketTunnelNetworkSettings
-        // and the 10.7.0.1 loopback path alive so active idevice DVT GPS sessions stay intact.
-        //
-        // TODO: Replace with your pinned Libbox reload sequence:
-        //   Option A: If your Libbox exposes `commandServer.serviceReload()`, call it after saving config.
-        //   Option B: Validate new config first (`LibboxCheckConfig(configJSON)`), then:
-        //     stopLibbox()
-        //     try startLibbox(configJSON: configJSON)
-        //   Always validate before stopping the running service so bad configs do not break connectivity.
-        _ = configJSON
-    }
-
-    private func stopLibbox() {
-        // TODO:
-        // try? boxService?.close()
-        // boxService = nil
-    }
-
-    private func startLoopbackPumpIfStandalone() {
-        // Active only in standalone loopback-test mode (Step 1 MVP before attaching Libbox to packetFlow).
-        // Once Libbox owns the utun fd, move loopback reflection into the fd splitter so there is a single reader.
-        guard isRunning else { return }
-        packetFlow.readPackets { [weak self] packets, protocols in
-            guard let self, self.isRunning else { return }
-            self.loopbackQueue.async {
-                var outPackets: [Data] = []
-                var outProtocols: [NSNumber] = []
-
-                for (index, packet) in packets.enumerated() {
-                    if let reflected = LoopbackReflector.reflectIfLoopback(packet: packet) {
-                        outPackets.append(reflected)
-                        outProtocols.append(protocols[index])
-                    }
-                }
-
-                if !outPackets.isEmpty {
-                    self.packetFlow.writePackets(outPackets, withProtocols: outProtocols)
-                }
-
-                self.startLoopbackPumpIfStandalone()
-            }
+    private func resolveTunnelFD() -> Int32 {
+        if let fd = packetFlow.value(forKeyPath: "socket.fileDescriptor") as? Int32, fd >= 0 {
+            return fd
         }
+        return VlesscoreGetTunnelFileDescriptor()
+    }
+
+    private func startCore(configJSON: String) throws {
+        let tunFd = resolveTunnelFD()
+        guard tunFd >= 0 else {
+            throw NSError(
+                domain: "PacketTunnelProvider",
+                code: 1,
+                userInfo: [NSLocalizedDescriptionKey: "无法获取 utun 文件描述符"]
+            )
+        }
+        try VlesscoreStart(configJSON, tunFd)
+    }
+
+    private func reloadCore(configJSON: String) throws {
+        // Validates config first, then swaps sing-box on the same utun fd without resetting
+        // NEPacketTunnelNetworkSettings or tearing down 10.7.0.1 loopback / DVT GPS sessions.
+        try VlesscoreReload(configJSON)
+    }
+
+    private func stopCore() {
+        VlesscoreStop()
     }
 }

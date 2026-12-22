@@ -1,41 +1,121 @@
-name: iOS Helper Checks
+name: iOS Build & Checks
 
 on:
   workflow_dispatch:
   push:
     branches: [ main ]
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   check-config-tools:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.24.7"
+          cache-dependency-path: go-core/go.sum
+
       - name: Run Python VLESS config generator tests
         run: python3 -m unittest discover -s tools -p "test_*.py" -v
+
       - name: Validate shell script syntax
         run: |
           bash -n scripts/build_libbox.sh
+          bash -n scripts/build_vlesscore.sh
           bash -n scripts/build_idevice_xcframework.sh
 
-  # Uncomment once you commit your Xcode project (ios-vless-gps.xcodeproj) and pin versions:
-  # build-unsigned-ios:
-  #   runs-on: macos-latest
-  #   steps:
-  #     - uses: actions/checkout@v4
-  #     - name: Build minimal Libbox.xcframework
-  #       env:
-  #         SINGBOX_REF: v1.12.12
-  #       run: ./scripts/build_libbox.sh
-  #     - name: Build idevice FFI
-  #       run: ./scripts/build_idevice_xcframework.sh
-  #     - name: Archive unsigned IPA (code signing disabled)
-  #       run: |
-  #         xcodebuild -project ios-vless-gps.xcodeproj \
-  #           -scheme VlessGPS \
-  #           -configuration Release \
-  #           -sdk iphoneos \
-  #           CODE_SIGNING_ALLOWED=NO \
-  #           build
+      - name: Run Go core config and loopback tests
+        working-directory: go-core
+        run: go test -v -tags with_gvisor,with_utls ./...
+
+  build-unsigned-ipa:
+    runs-on: macos-latest
+    needs: check-config-tools
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.24.7"
+          cache-dependency-path: go-core/go.sum
+
+      - name: Ensure Rust iOS target & XcodeGen
+        run: |
+          rustup target add aarch64-apple-ios
+          if ! command -v xcodegen >/dev/null 2>&1; then
+            brew install xcodegen
+          fi
+          xcodebuild -version
+          go version
+          rustc --version
+
+      - name: Cache VlessCore.xcframework
+        id: cache-vlesscore
+        uses: actions/cache@v4
+        with:
+          path: Frameworks/VlessCore.xcframework
+          key: vlesscore-${{ runner.os }}-${{ hashFiles('go-core/**') }}
+
+      - name: Build minimal VlessCore.xcframework
+        if: steps.cache-vlesscore.outputs.cache-hit != 'true'
+        run: |
+          chmod +x scripts/build_vlesscore.sh
+          ./scripts/build_vlesscore.sh
+
+      - name: Cache idevice-ffi static library
+        id: cache-idevice
+        uses: actions/cache@v4
+        with:
+          path: |
+            Vendor/idevice/libidevice_ffi.a
+            Vendor/idevice/idevice.h
+          key: idevice-ffi-${{ runner.os }}-49e95846-${{ hashFiles('scripts/build_idevice_xcframework.sh') }}
+
+      - name: Build pinned idevice-ffi static library
+        if: steps.cache-idevice.outputs.cache-hit != 'true'
+        run: |
+          chmod +x scripts/build_idevice_xcframework.sh
+          ./scripts/build_idevice_xcframework.sh
+
+      - name: Generate Xcode project via XcodeGen
+        run: xcodegen generate
+
+      - name: Build unsigned Release app (iphoneos)
+        run: |
+          set -o pipefail
+          xcodebuild \
+            -project VlessGPS.xcodeproj \
+            -scheme VlessGPS \
+            -configuration Release \
+            -sdk iphoneos \
+            -derivedDataPath DerivedData \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            DEVELOPMENT_TEAM="" \
+            clean build
+
+      - name: Package unsigned IPA
+        run: |
+          APP_PATH="DerivedData/Build/Products/Release-iphoneos/VlessGPS.app"
+          test -d "$APP_PATH"
+          mkdir -p dist/Payload
+          cp -R "$APP_PATH" dist/Payload/
+          (cd dist && zip -r -y ../VlessGPS-unsigned.ipa Payload)
+          ls -lh VlessGPS-unsigned.ipa
+
+      - name: Upload unsigned IPA artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: VlessGPS-unsigned-ipa
+          path: VlessGPS-unsigned.ipa
+          retention-days: 14

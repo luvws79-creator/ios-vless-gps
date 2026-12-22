@@ -1,0 +1,41 @@
+name: iOS Helper Checks
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [ main ]
+
+jobs:
+  check-config-tools:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Run Python VLESS config generator tests
+        run: python3 -m unittest discover -s tools -p "test_*.py" -v
+      - name: Validate shell script syntax
+        run: |
+          bash -n scripts/build_libbox.sh
+          bash -n scripts/build_idevice_xcframework.sh
+
+  # Uncomment once you commit your Xcode project (ios-vless-gps.xcodeproj) and pin versions:
+  # build-unsigned-ios:
+  #   runs-on: macos-latest
+  #   steps:
+  #     - uses: actions/checkout@v4
+  #     - name: Build minimal Libbox.xcframework
+  #       env:
+  #         SINGBOX_REF: v1.12.12
+  #       run: ./scripts/build_libbox.sh
+  #     - name: Build idevice FFI
+  #       run: ./scripts/build_idevice_xcframework.sh
+  #     - name: Archive unsigned IPA (code signing disabled)
+  #       run: |
+  #         xcodebuild -project ios-vless-gps.xcodeproj \
+  #           -scheme VlessGPS \
+  #           -configuration Release \
+  #           -sdk iphoneos \
+  #           CODE_SIGNING_ALLOWED=NO \
+  #           build

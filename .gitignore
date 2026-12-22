@@ -1,0 +1,25 @@
+# macOS
+.DS_Store
+
+# Xcode
+DerivedData/
+*.xcuserstate
+xcuserdata/
+build/
+*.ipa
+*.dSYM.zip
+*.dSYM
+
+# Build artifacts & vendored frameworks
+.build-libbox/
+.build-idevice/
+Frameworks/
+
+# Python
+__pycache__/
+*.py[cod]
+
+# Secrets / local pairing credentials (NEVER commit!)
+pairingFile.plist
+*.mobiledevicepairing
+singbox-config.json
